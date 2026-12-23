@@ -1,0 +1,83 @@
+name: usage-report
+
+# Read-only: fetch the hosted-checker usage aggregates from the droplet and
+# print ONLY the derived headline numbers needed to evaluate the adoption gate.
+#
+# Why this exists: the usage report is written to /var/log/inkcheck on the
+# droplet and is deliberately never served over HTTP (privacy by design). The
+# droplet key lives only in Actions secrets, so the one demand instrument this
+# project has was unreadable by the person who needs to read it. This closes
+# that gap without exposing anything: the report holds daily aggregate counters
+# only (no IPs, user agents, request IDs, story text, or report contents), and
+# this job prints just the totals, never the raw file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Count sessions on/after this UTC date (YYYY-MM-DD)"
+        required: false
+        default: "2026-07-08"
+
+permissions:
+  contents: read
+
+jobs:
+  usage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch usage aggregates (read-only)
+        env:
+          SSH_KEY: ${{ secrets.DROPLET_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DROPLET_HOST }}
+          SSH_USER: ${{ secrets.DROPLET_USER }}
+          SINCE: ${{ inputs.since }}
+        run: |
+          if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::error::Missing DROPLET_SSH_KEY / DROPLET_HOST / DROPLET_USER secrets."
+            exit 1
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          # Pull raw aggregates to a temp file; never echo the file itself.
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes \
+            "$SSH_USER@$SSH_HOST" \
+            'cat /var/log/inkcheck/*.json 2>/dev/null || true' > /tmp/usage.ndjson
+          python3 - "$SINCE" <<'PY'
+          import json, sys, pathlib
+          since = sys.argv[1]
+          raw = pathlib.Path("/tmp/usage.ndjson").read_text().strip()
+          if not raw:
+              print("RESULT: no usage report found on the droplet "
+                    "(timer never ran, or log rotated away).")
+              print("Per the gate's own terms, uncollectable == zero.")
+              raise SystemExit(0)
+          days, parsed = [], 0
+          dec = json.JSONDecoder()
+          i = 0
+          while i < len(raw):
+              raw_i = raw.find("{", i)
+              if raw_i < 0: break
+              try:
+                  obj, end = dec.raw_decode(raw, raw_i); i = end; parsed += 1
+              except Exception:
+                  break
+              if isinstance(obj, dict): days.append(obj)
+          def tot(key):
+              s = 0
+              for d in days:
+                  if str(d.get("date", d.get("day", "")))[:10] >= since:
+                      v = d.get(key)
+                      if isinstance(v, (int, float)): s += v
+              return s
+          print(f"records parsed: {parsed}   counting since {since}")
+          for k in ("externalVisits", "visits", "completions", "completed",
+                    "rejections", "supportClicks", "hostedLimitHits",
+                    "uniqueBrowsers", "approxUniqueBrowsers"):
+              v = tot(k)
+              if v: print(f"  {k}: {v}")
+          print("\nGate input = distinct EXTERNAL hosted sessions since "
+                f"{since}. Compare against the ~20 threshold.")
+          PY
