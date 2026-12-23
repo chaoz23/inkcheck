@@ -10,6 +10,10 @@ name: usage-report
 # that gap without exposing anything: the report holds daily aggregate counters
 # only (no IPs, user agents, request IDs, story text, or report contents), and
 # this job prints just the totals, never the raw file.
+#
+# The store is a docker volume (INKCHECK_WEB_USAGE_FILE inside the container),
+# so the only correct reader is the app's own renderer, dist/usage-report.js.
+# A failed read fails the job: it must never be reported as "zero usage".
 
 on:
   workflow_dispatch:
@@ -25,59 +29,47 @@ permissions:
 jobs:
   usage:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      APP_DIR: ${{ vars.APP_DIR || '/root/inkcheck' }}
     steps:
-      - name: Fetch usage aggregates (read-only)
+      - name: Render usage aggregates on the droplet (read-only)
         env:
           SSH_KEY: ${{ secrets.DROPLET_SSH_KEY }}
           SSH_HOST: ${{ secrets.DROPLET_HOST }}
           SSH_USER: ${{ secrets.DROPLET_USER }}
           SINCE: ${{ inputs.since }}
         run: |
+          set -euo pipefail
           if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
             echo "::error::Missing DROPLET_SSH_KEY / DROPLET_HOST / DROPLET_USER secrets."
             exit 1
+          fi
+          if ! printf '%s' "$SINCE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+            echo "::error::since must be YYYY-MM-DD"
+            exit 1
+          fi
+          # Inclusive day count from SINCE to today (UTC); the renderer accepts 1-400.
+          days=$(( ( $(date -u +%s) - $(date -u -d "$SINCE" +%s) ) / 86400 + 1 ))
+          if [ "$days" -lt 1 ]; then days=1; fi
+          if [ "$days" -gt 400 ]; then
+            echo "::warning::window capped at 400 days (the store's retention)"
+            days=400
           fi
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
-          # Pull raw aggregates to a temp file; never echo the file itself.
+          printf -v remote_app_dir '%q' "$APP_DIR"
+          # The renderer prints aggregate totals only; nothing else is read.
           ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes \
             "$SSH_USER@$SSH_HOST" \
-            'cat /var/log/inkcheck/*.json 2>/dev/null || true' > /tmp/usage.ndjson
-          python3 - "$SINCE" <<'PY'
-          import json, sys, pathlib
-          since = sys.argv[1]
-          raw = pathlib.Path("/tmp/usage.ndjson").read_text().strip()
-          if not raw:
-              print("RESULT: no usage report found on the droplet "
-                    "(timer never ran, or log rotated away).")
-              print("Per the gate's own terms, uncollectable == zero.")
-              raise SystemExit(0)
-          days, parsed = [], 0
-          dec = json.JSONDecoder()
-          i = 0
-          while i < len(raw):
-              raw_i = raw.find("{", i)
-              if raw_i < 0: break
-              try:
-                  obj, end = dec.raw_decode(raw, raw_i); i = end; parsed += 1
-              except Exception:
-                  break
-              if isinstance(obj, dict): days.append(obj)
-          def tot(key):
-              s = 0
-              for d in days:
-                  if str(d.get("date", d.get("day", "")))[:10] >= since:
-                      v = d.get(key)
-                      if isinstance(v, (int, float)): s += v
-              return s
-          print(f"records parsed: {parsed}   counting since {since}")
-          for k in ("externalVisits", "visits", "completions", "completed",
-                    "rejections", "supportClicks", "hostedLimitHits",
-                    "uniqueBrowsers", "approxUniqueBrowsers"):
-              v = tot(k)
-              if v: print(f"  {k}: {v}")
-          print("\nGate input = distinct EXTERNAL hosted sessions since "
-                f"{since}. Compare against the ~20 threshold.")
-          PY
+            "set -eu; cd -- $remote_app_dir; docker compose exec -T inkcheck node dist/usage-report.js --days $days" \
+            > /tmp/usage.txt
+          if ! grep -q '^External page visits: ' /tmp/usage.txt; then
+            echo "::error::Renderer returned no usage totals; treat as a failed read, not as zero."
+            exit 1
+          fi
+          cat /tmp/usage.txt
+          echo
+          echo "Gate input = 'Estimated external unique browsers' since $SINCE, against the ~20 threshold."
