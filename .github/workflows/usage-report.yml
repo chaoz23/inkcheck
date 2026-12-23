@@ -1,0 +1,75 @@
+name: usage-report
+
+# Read-only: fetch the hosted-checker usage aggregates from the droplet and
+# print ONLY the derived headline numbers needed to evaluate the adoption gate.
+#
+# Why this exists: the usage report is written to /var/log/inkcheck on the
+# droplet and is deliberately never served over HTTP (privacy by design). The
+# droplet key lives only in Actions secrets, so the one demand instrument this
+# project has was unreadable by the person who needs to read it. This closes
+# that gap without exposing anything: the report holds daily aggregate counters
+# only (no IPs, user agents, request IDs, story text, or report contents), and
+# this job prints just the totals, never the raw file.
+#
+# The store is a docker volume (INKCHECK_WEB_USAGE_FILE inside the container),
+# so the only correct reader is the app's own renderer, dist/usage-report.js.
+# A failed read fails the job: it must never be reported as "zero usage".
+
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Count sessions on/after this UTC date (YYYY-MM-DD)"
+        required: false
+        default: "2026-07-08"
+
+permissions:
+  contents: read
+
+jobs:
+  usage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      APP_DIR: ${{ vars.APP_DIR || '/root/inkcheck' }}
+    steps:
+      - name: Render usage aggregates on the droplet (read-only)
+        env:
+          SSH_KEY: ${{ secrets.DROPLET_SSH_KEY }}
+          SSH_HOST: ${{ secrets.DROPLET_HOST }}
+          SSH_USER: ${{ secrets.DROPLET_USER }}
+          SINCE: ${{ inputs.since }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ] || [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ]; then
+            echo "::error::Missing DROPLET_SSH_KEY / DROPLET_HOST / DROPLET_USER secrets."
+            exit 1
+          fi
+          if ! printf '%s' "$SINCE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+            echo "::error::since must be YYYY-MM-DD"
+            exit 1
+          fi
+          # Inclusive day count from SINCE to today (UTC); the renderer accepts 1-400.
+          days=$(( ( $(date -u +%s) - $(date -u -d "$SINCE" +%s) ) / 86400 + 1 ))
+          if [ "$days" -lt 1 ]; then days=1; fi
+          if [ "$days" -gt 400 ]; then
+            echo "::warning::window capped at 400 days (the store's retention)"
+            days=400
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          printf -v remote_app_dir '%q' "$APP_DIR"
+          # The renderer prints aggregate totals only; nothing else is read.
+          ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "set -eu; cd -- $remote_app_dir; docker compose exec -T inkcheck node dist/usage-report.js --days $days" \
+            > /tmp/usage.txt
+          if ! grep -q '^External page visits: ' /tmp/usage.txt; then
+            echo "::error::Renderer returned no usage totals; treat as a failed read, not as zero."
+            exit 1
+          fi
+          cat /tmp/usage.txt
+          echo
+          echo "Gate input = 'Estimated external unique browsers' since $SINCE, against the ~20 threshold."
